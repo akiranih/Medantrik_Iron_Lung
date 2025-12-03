@@ -1,0 +1,775 @@
+#include <stdio.h>
+#include "stdlib.h"
+#include "config.h"
+#include "tm1637.h"
+#include "picoRGB.h"
+#include "define.h"
+#include <FreeRTOS.h>
+#include <task.h>
+#include "queue.h"
+#include "hardware/gpio.h"
+#include "hardware/irq.h"
+#include "hardware/timer.h"
+#include "hardware/pwm.h"
+#include "hardware/uart.h"
+#include "pico/stdlib.h"
+#include "pico/multicore.h"
+#include "pico/bootrom.h"
+#include "pico_servo.h"
+#include "pico/time.h"
+#include <math.h>
+//#include "driver/uart.h"
+//#include "esp_log.h"
+#include <string.h>
+#define SW1 17
+#define SW2 16
+#define period  18
+// UART configuration
+#define UART_ID uart0
+#define BAUD_RATE 115200
+#define MAX_TESTS 10
+#define BUFFER_SIZE 100
+#define UART_TX_PIN 0
+#define UART_RX_PIN 1
+const int SERVO_PIN_2 = 26;
+const int SERVO_PIN_1 = 19;
+#define PWM_SERVO1_GPIO 25         // Change as needed
+#define PWM_SERVO1_SLICE 0         // Pico has 8 PWM slices
+#define PWM_SERVO2_GPIO 26         // Change as needed
+#define PWM_SERVO2_SLICE 0         // Pico has 8 PWM slices
+#define PWM_FREQ_HZ 50            // 50Hz for servo
+#define LED0 10
+#define LED1 11
+#define LED2 12
+#define LED3 13
+#define LED4 14
+const int led_pins[5] = {LED0, LED1, LED2, LED3, LED4};
+
+typedef struct {
+    int score;
+    int mode;
+    int duration;
+} LungTestData;
+LungTestData lungTests[MAX_TESTS];
+volatile int mode = 1;
+int testCount = 0;
+int counter1 = 0;
+int m1=0;
+int s1=0;
+int m2=0;
+int s2=0;
+float temp2 = 100.0;
+float flow_rate=0.0;
+volatile float total_volume=0.0;
+int score = 0;
+volatile bool is_breathing_active=false;
+absolute_time_t last_sw1_press = {0};
+absolute_time_t last_sw2_press = {0};
+const uint DEBOUNCE_MS = 300;
+TaskHandle_t irTaskHandle=NULL;
+TaskHandle_t countdownTaskHandle = NULL;
+TaskHandle_t encoderPrintTaskHandle = NULL;  // <--- Add this
+// === Global Objects ===
+tm1637_display_t display1;
+tm1637_display_t display2;
+// === Queues ===
+QueueHandle_t irEventQueue;
+QueueHandle_t meterQueue;
+
+// === Volatile states updated in ISRs ===
+volatile bool dir = 0; // CW 0, CCW 1 (matching ESP32 logic)
+volatile uint32_t counter = 0;
+volatile uint8_t last_int = 0; // State machine: 21, 20, 31, 30
+volatile bool ir0state = 0;
+volatile bool ir1state = 0;
+volatile bool print_ready = false;
+volatile int time_set = 0;// Minutes: from encoder1 (0–9)
+volatile int limit_set = 0;// Limit: from encoder2 (0–4)
+volatile int countdown_time = 0;// Countdown timer value
+volatile bool cloud_sent=false;
+volatile uint32_t max_led_reached = 0;
+
+// Rotary variables are shared with Core 0
+volatile int encoder1_position = 0;
+volatile int encoder2_position = 0;
+
+char uart_rx_buffer[64];
+int uart_rx_index = 0;
+char inputBuffer[100];  
+
+//Function definitions 
+void encoder_gpio_callback(uint gpio, uint32_t events);
+void gpio_callback(uint gpio, uint32_t events);
+void unified_gpio_callback(uint gpio, uint32_t events);
+void button_gpio_callback(uint gpio, uint32_t events);
+void CountdownTask(void *pvParams);
+void IRMonitorTask(void *params);
+void setup_servo1();
+void setup_servo2();
+void ServoTask1(void *pvParameters);
+void ServoTask2(void *pvParameters);
+//Core 1 code 
+void core1_main() {
+    gpio_init(ENC1_A); gpio_set_dir(ENC1_A, GPIO_IN); 
+    gpio_init(ENC1_B); gpio_set_dir(ENC1_B, GPIO_IN); 
+    gpio_init(ENC2_A); gpio_set_dir(ENC2_A, GPIO_IN);
+    gpio_init(ENC2_B); gpio_set_dir(ENC2_B, GPIO_IN);
+
+    while (true) {
+        tight_loop_contents(); // keep core1 alive
+    }
+}
+// void reboot_to_bootsel() {
+//     reset_usb_boot(0, 0);
+// }
+
+void processData(const char *data) {
+    if (strncmp(data, "submit", 6) == 0) {
+        printf("Final JSON:\n{\n  \"tests\": [\n");
+        for (int i = 0; i < testCount; ++i) {
+            printf("    {\"score\": %d, \"mode\": %d, \"duration\": %d}%s\n",
+                   lungTests[i].score,
+                   lungTests[i].mode,
+                   lungTests[i].duration,
+                   (i < testCount - 1) ? "," : "");
+        }
+        printf("  ]\n}\n");
+
+        testCount = 0; 
+        return;
+    }
+
+    // Expected format: #<score>-<mode>-<duration>*
+    if (data[0] == '#' && data[strlen(data) - 1] == '*') {
+        int score, mode, duration;
+        if (sscanf(data, "#%d-%d-%d*", &score, &mode, &duration) == 3) {
+            if (testCount < MAX_TESTS) {
+                lungTests[testCount].score = score;
+                lungTests[testCount].mode = mode;
+                lungTests[testCount].duration = duration;
+                testCount++;
+                char buf[BUFFER_SIZE];
+                snprintf(buf, sizeof(buf), "Passed: Score=%d, Mode=%d, Duration=%d\r\n", score, mode, duration);
+                uart_write_blocking(UART_ID, (uint8_t*)buf, strlen(buf));
+        
+            } else {
+                char buf[BUFFER_SIZE];
+                snprintf(buf, sizeof(buf), "Maximum test limit reached.\r\n");
+                uart_write_blocking(UART_ID, (uint8_t*)buf, strlen(buf));
+            }
+        } else {
+            char buf[BUFFER_SIZE];
+            snprintf(buf, sizeof(buf), "Invalid input format.\r\n");
+            uart_write_blocking(UART_ID, (uint8_t*)buf, strlen(buf));
+        }
+    } else {
+        char buf[BUFFER_SIZE];
+        snprintf(buf, sizeof(buf), "Error: Data must start with '#' and end with '*'\r\n");
+        uart_write_blocking(UART_ID, (uint8_t*)buf, strlen(buf));
+    }
+}
+
+//simulates UART reception
+void on_uart_rx(const char *uartData) {
+    // Safely copy to buffer
+    strncpy(inputBuffer, uartData, sizeof(inputBuffer) - 1);
+    inputBuffer[sizeof(inputBuffer) - 1] = '\0';  // Null-terminate
+
+    processData(inputBuffer);
+}
+
+void UARTTask(void *pvParameters) {
+    while (1) {
+        if (uart_is_readable(UART_ID)) {
+            char ch = uart_getc(UART_ID);
+            uart_rx_buffer[uart_rx_index++] = ch;
+            uart_rx_buffer[uart_rx_index] = '\0';
+            if (strstr(uart_rx_buffer, "$start_test$")) {
+                uart_puts(UART_ID, "$TS$\r\n");
+                uart_rx_index = 0;
+                uart_rx_buffer[0] = '\0';
+                is_breathing_active = true;
+                xTaskCreate(IRMonitorTask, "IRTask", 1024, NULL, 2, &irTaskHandle);
+                if (countdownTaskHandle == NULL) {
+                    xTaskCreate(CountdownTask, "Countdown", 1024, NULL, 2, &countdownTaskHandle);
+                }
+                if (encoderPrintTaskHandle != NULL) {
+                    vTaskSuspend(encoderPrintTaskHandle);
+                }
+            }
+            if (uart_rx_index >= sizeof(uart_rx_buffer) - 1) {
+                uart_rx_index = 0;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+
+void app_main() {
+    // Initialize stdio (USB serial for debugging)
+    stdio_init_all();
+    sleep_ms(2000); // wait for USB serial to connect
+
+    // Init UART0
+    uart_init(UART_ID, BAUD_RATE);
+    uart_puts(UART_ID, "UART Reversed Pins Working!\r\n");
+    gpio_set_function(UART_TX_PIN, GPIO_FUNC_UART);
+    gpio_set_function(UART_RX_PIN, GPIO_FUNC_UART);
+    uart_set_format(UART_ID, 8, 1, UART_PARITY_NONE);
+    uart_set_fifo_enabled(UART_ID, true);
+
+    // Create FreeRTOS task to read UART
+    xTaskCreate(UARTTask, "UART Task", 256, NULL, tskIDLE_PRIORITY + 1, NULL);
+    
+    // Start FreeRTOS scheduler
+    vTaskStartScheduler();
+    
+    // Code should never reach here
+    while (1) {
+        tight_loop_contents();
+    }
+}
+
+
+// === ISR Handlers ===
+void gpio_callback(uint gpio, uint32_t events) {
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+
+    if (gpio == IR0) {
+        ir0state = gpio_get(IR0);
+        counter++;
+
+        if (last_int == 0) {
+            last_int = ir0state ? 21 : 20;
+        } else {
+            if (ir0state) { // A rising edge
+                dir = (last_int == 30) ? 0 : 1;
+                last_int = 21;
+            } else { // A falling edge
+                dir = (last_int == 31) ? 0 : 1;
+                last_int = 20;
+            }
+        }
+    }
+
+    if (gpio == IR1) {
+        ir1state = gpio_get(IR1);
+
+        if (last_int == 0) {
+            last_int = ir1state ? 31 : 30;
+        } else {
+            if (ir1state) { // B rising edge
+                dir = (last_int == 21) ? 0 : 1;
+                last_int = 31;
+            } else { // B falling edge
+                dir = (last_int == 20) ? 0 : 1;
+                last_int = 30;
+            }
+        }
+    }
+
+    uint32_t event_code = gpio;
+    xQueueSendFromISR(irEventQueue, &event_code, &xHigherPriorityTaskWoken);
+    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+}
+
+// === Task Definitions ===
+void IRMonitorTask(void *params) {
+    uint32_t event_gpio;
+    TickType_t last_tick = xTaskGetTickCount();
+    total_volume=0.0;
+    counter=0;
+    while (is_breathing_active) {  
+        if (xQueueReceive(irEventQueue, &event_gpio, pdMS_TO_TICKS(100))) {
+            
+        }
+
+        TickType_t now = xTaskGetTickCount();
+        if ((now - last_tick) >= pdMS_TO_TICKS(80)) {
+            last_tick = now;
+
+            float x = counter;
+            flow_rate = (0.00093 * pow(x, 3) - 0.11446 * pow(x, 2) + 14.04265 * x - 18.81495) * 0.92 / 2;
+            if (flow_rate < 0) flow_rate = 0;
+            float volume = (flow_rate * period / 1000.0) / 60.0;
+            total_volume += volume;
+            // xQueueSend(flowRateQueue, &flow_rate, 0);
+            //printf("Current Volume: %.2f\n", total_volume);
+            char buffer[50];
+            snprintf(buffer, sizeof(buffer), "Current Volume: %.2f\r\n", total_volume);
+            // uart_puts(uart0, buffer);
+            uart_write_blocking(UART_ID, (uint8_t*)buffer, strlen(buffer));
+            counter = 0;
+        }
+    }
+    irTaskHandle = NULL;
+    vTaskDelete(NULL);
+}
+
+
+
+void button_gpio_callback(uint gpio, uint32_t events) {
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    absolute_time_t now = get_absolute_time();
+
+    if (gpio == SW1) {
+        if (absolute_time_diff_us(last_sw1_press, now) < DEBOUNCE_MS * 1000) return;
+        last_sw1_press = now;
+
+        if (!is_breathing_active) {
+            //printf("Inhale or Exhale Started\n");
+            //total_volume = 0;
+            uart_puts(UART_ID, "Inhale or Exhale Started\r\n");
+            print_ready = false;
+            is_breathing_active = true;
+            xTaskCreate(IRMonitorTask, "IRTask", 1024, NULL, 2, &irTaskHandle);
+            if (countdownTaskHandle == NULL) {
+                xTaskCreate(CountdownTask, "Countdown", 1024, NULL, 2, &countdownTaskHandle);
+            }
+            if (encoderPrintTaskHandle != NULL) {
+                vTaskSuspend(encoderPrintTaskHandle);
+            }
+
+        }
+    } else if (gpio == SW2) {
+        if (absolute_time_diff_us(last_sw2_press, now) < DEBOUNCE_MS * 1000) return;
+        last_sw2_press = now;
+
+        if (is_breathing_active) {
+            //printf("Breathing Test Ended\n");
+            uart_puts(UART_ID, "Breathing Test Ended\r\n");
+            is_breathing_active = false; 
+            print_ready = true;
+            if (encoderPrintTaskHandle != NULL) {
+                vTaskResume(encoderPrintTaskHandle);
+            }
+        }
+    }
+
+    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+}
+
+
+void FinalVolumeTask(void *pvParams) {
+    while (1) {
+        if (print_ready) {
+            //printf("Final Volume: %.2f\n", total_volume);
+            char buffer[50];
+            snprintf(buffer, sizeof(buffer), "Final Volume :%.2f\r\n", total_volume);
+            uart_puts(UART_ID, buffer);
+            //uart_puts(UART_ID, "$STC\r\n");
+            print_ready = false;
+            cloud_sent = true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
+void setup_servo1() {
+    gpio_set_function(PWM_SERVO1_GPIO, GPIO_FUNC_PWM);
+    uint slice_num = pwm_gpio_to_slice_num(PWM_SERVO1_GPIO);
+    pwm_config config = pwm_get_default_config();
+    pwm_config_set_clkdiv(&config, 64.f);  // Use divider to get ~50Hz
+    pwm_init(slice_num, &config, true);
+}
+
+
+void setup_servo2() {
+    gpio_set_function(PWM_SERVO2_GPIO, GPIO_FUNC_PWM);
+    uint slice_num = pwm_gpio_to_slice_num(PWM_SERVO2_GPIO);
+    pwm_config config = pwm_get_default_config();
+    pwm_config_set_clkdiv(&config, 64.f);  // Use divider to get ~50Hz
+    pwm_init(slice_num, &config, true);
+}
+
+void set_servo1_angle(int angle) {
+    if (angle < 0) angle = 0;
+    if (angle > 180) angle = 180;
+
+    float min_pulse_ms = 0.5;
+    float max_pulse_ms = 2.5;
+    float pulse_width_ms = min_pulse_ms + (angle / 180.0f) * (max_pulse_ms - min_pulse_ms);
+
+    float pwm_period_ms = 20.0f;
+    uint16_t top = 39062;
+
+    pwm_set_wrap(PWM_SERVO1_SLICE, top);
+    uint16_t level = (pulse_width_ms / pwm_period_ms) * top;
+    pwm_set_gpio_level(PWM_SERVO1_GPIO, level);
+}
+
+void set_servo2_angle(int angle) {
+    if (angle < 0) angle = 0;
+    if (angle > 180) angle = 180;
+
+    float min_pulse_ms = 0.5;
+    float max_pulse_ms = 2.5;
+    float pulse_width_ms = min_pulse_ms + (angle / 180.0f) * (max_pulse_ms - min_pulse_ms);
+
+    float pwm_period_ms = 20.0f;
+    uint16_t top = 39062;
+
+    pwm_set_wrap(PWM_SERVO2_SLICE, top);
+    uint16_t level = (pulse_width_ms / pwm_period_ms) * top;
+    pwm_set_gpio_level(PWM_SERVO2_GPIO, level);
+}
+
+// Servo 1 → Mode (0–4 values)
+void ServoTask1(void *pvParameters)
+{
+    setup_servo1();  
+    int last_limit = -2;
+
+    while (1) {
+        if (limit_set != last_limit && limit_set >= 0 && limit_set <= 4) {
+            last_limit = limit_set;
+
+            int angle = limit_set * 45;  // map 0–4 → 0–180
+            set_servo1_angle(angle);
+
+            char msg[50];
+            sprintf(msg, "Servo1 (Mode) Angle : %d\r\n", angle);
+            uart_puts(UART_ID, msg);
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+// Servo 2 → LED progress
+void ServoTask2(void* pvParameters)
+{
+    setup_servo2();  
+    int last_led = -1;
+
+    while (1) {
+        int current_led = (int)max_led_reached - 1;
+
+        if (max_led_reached == 0) {
+            set_servo2_angle(129.2);
+            last_led = -1;
+        }
+        else if (current_led >= 0 && current_led < NUMLEDS && current_led != last_led) {
+            int angle = 129.2-(current_led) * 6.8;   
+            set_servo2_angle(angle);  // if you want reverse
+            last_led = current_led;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char* pcTaskName)
+{
+    panic("Stack overflow. Task: %s\n", pcTaskName);
+}
+
+void vApplicationMallocFailedHook()
+{
+    panic("malloc failed");
+}
+
+static void ledTask(void* pvParameters)
+{
+    gpio_init(PICO_DEFAULT_LED_PIN);
+    gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
+
+    while (true)
+    {
+        gpio_put(PICO_DEFAULT_LED_PIN, true);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        gpio_put(PICO_DEFAULT_LED_PIN, false);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+static void StripTask(void* pvParameters)
+{
+    static bool led_status[NUMLEDS] = {false};         // Track ON LEDs
+    //static uint32_t max_led_reached = 0;               // Highest LED index reached
+    static bool session_ended = false;                 // Has session ended?
+    static TickType_t end_timer = 0;                   // 7s hold timer
+    static bool holding_result = false;                // Are we in hold state?
+
+    while (true) {
+        TickType_t current_tick = xTaskGetTickCount();
+        float current_volume = total_volume;
+
+        // --- Session End Check ---
+        if (!is_breathing_active && current_volume > 0 && !session_ended) {
+            session_ended = true;
+            holding_result = true;
+            end_timer = current_tick;  // Start 7-second hold
+        }
+
+        // --- 7-Second Hold Phase ---
+        if (holding_result) {
+            if ((current_tick - end_timer) >= pdMS_TO_TICKS(7000)) {
+                for (int i = 0; i < NUMLEDS; i++) {
+                    led_status[i] = false;
+                }
+                max_led_reached = 0;
+
+                // 🔹 Immediately reset Servo2 back to 0 when LEDs clear
+                set_servo2_angle(129.2);
+
+                session_ended = false;
+                holding_result = false;
+            }
+        }
+
+        int a=m1;
+        int b=s1;
+        // --- Active Breathing Phase ---
+        if (!holding_result && is_breathing_active) {
+            float breathing_rate = current_volume*(m1*60+s1)/(a*60+b);
+            if (breathing_rate > 50.0f) breathing_rate = 50.0f;
+            if (breathing_rate < 0.0f) breathing_rate = 0.0f;
+
+            uint32_t target_leds = (uint32_t)((breathing_rate / 50.0f) * NUMLEDS);
+
+            if (target_leds > max_led_reached) {
+                for (uint32_t i = max_led_reached; i < target_leds && i < NUMLEDS; i++) {
+                    led_status[i] = true;
+                }
+                max_led_reached = target_leds;
+            }
+        }
+
+        // --- LED Update ---
+        strip_clear();
+        for (int i = 0; i < NUMLEDS; i++) {
+            if (led_status[i]) {
+                if (i < NUMLEDS / 3) {
+                    strip_set_led_color(i, 0, 200, 0);     // Green = Low Volume
+                } else if (i < 2 * NUMLEDS / 3) {
+                    strip_set_led_color(i, 200, 200, 0);   // Yellow = Medium Volume
+                } else {
+                    strip_set_led_color(i, 200, 0, 0);     // Red = High Volume
+                }
+            }
+        }
+        strip_update();
+
+        vTaskDelay(pdMS_TO_TICKS(50));  // Update every 50ms
+    }
+}
+
+
+void EncoderPrintTask(void *pvParams) {
+    while (1) {
+        // Test raw GPIO readings
+        bool enc1_a = gpio_get(ENC1_A);
+        bool enc1_b = gpio_get(ENC1_B);
+        bool enc2_a = gpio_get(ENC2_A);
+        bool enc2_b = gpio_get(ENC2_B);
+        
+        //printf("Raw: E1A=%d E1B=%d E2A=%d E2B=%d | Pos: E1=%d E2=%d\n", 
+         //      enc1_a, enc1_b, enc2_a, enc2_b, 
+        //       encoder1_position, encoder2_position);
+        // int minutes = time_set / 60;
+        // int seconds = time_set % 60;
+        // int display_value = minutes * 100 + seconds;
+        // tm1637_display_number(&display1, display_value);
+        // tm1637_display_number(&display2, limit_set);
+        // vTaskDelay(pdMS_TO_TICKS(100));
+        if (!is_breathing_active) {
+            // Show encoder-set values only when test is NOT running
+            int minutes = time_set / 60;
+            int seconds = time_set % 60;
+            int display_value = minutes * 100 + seconds;
+            tm1637_display_number(&display1, display_value);
+            tm1637_display_number(&display2, limit_set);
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+void ModeLEDTask(void *pvParams) {
+    int last_mode = -1;
+    while (1) {
+        if (limit_set != last_mode && limit_set >= 0 && limit_set <= 4) {
+            last_mode = limit_set;
+            for (int i = 0; i < 5; i++) {
+                gpio_put(led_pins[i], (i == limit_set) ? 1 : 0);
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(50)); // check every 50ms
+    }
+}
+
+void CountdownTask(void *pvParams) {
+    countdown_time = time_set;
+    int elapsed_time = 0;
+
+    // Show initial values
+    m1 = countdown_time / 60;
+    s1 = countdown_time % 60;
+    tm1637_display_number(&display1, m1 * 100 + s1);
+    tm1637_display_number(&display2, limit_set); 
+
+    while (countdown_time > 0 && is_breathing_active) {
+        vTaskDelay(pdMS_TO_TICKS(1000));  // 1 second
+        countdown_time--;
+        elapsed_time++;
+
+        // Format MMSS
+        m1 = countdown_time / 60;
+        s1 = countdown_time % 60;
+        m2 = elapsed_time / 60;
+        s2 = elapsed_time % 60;
+
+        tm1637_display_number(&display1, m1 * 100 + s1);
+        //tm1637_display_number(&display2, m2 * 100 + s2);
+    }
+
+    if (is_breathing_active) {
+        is_breathing_active = false;
+        print_ready = true;
+        printf("Breathing Test Ended (Auto)\n");
+        if (encoderPrintTaskHandle != NULL) {
+            vTaskResume(encoderPrintTaskHandle);
+        }
+    }
+
+    countdownTaskHandle = NULL;
+    vTaskDelete(NULL);
+}
+
+
+
+int main()
+{   
+    #define DISPLAY1_CLK_GPIO 3 // Example GPIO pin for Display 1
+    #define DISPLAY1_DIO_GPIO 2 // Example GPIO pin for Display 1
+
+    #define DISPLAY2_CLK_GPIO 8 // Example GPIO pin for Display 2
+    #define DISPLAY2_DIO_GPIO 6 // Example GPIO pin for Display 2
+    
+    // Initialize each display with its specific pins
+    tm1637_init(&display1, DISPLAY2_CLK_GPIO, DISPLAY2_DIO_GPIO);
+    tm1637_init(&display2, DISPLAY1_CLK_GPIO, DISPLAY1_DIO_GPIO);
+
+    stdio_init_all();
+    for (int i = 0; i < 5; i++) 
+    {
+        gpio_init(led_pins[i]);
+        gpio_set_dir(led_pins[i], GPIO_OUT);
+        gpio_put(led_pins[i], 0);  // All OFF initially
+    }
+
+    printf("Firmware started\n");
+    setup_servo1();
+    setup_servo2();
+    // reboot_to_bootsel();
+    uart_init(uart0, 115200);  // 115200 baud
+    gpio_set_function(0, GPIO_FUNC_UART);  // TX
+    gpio_set_function(1, GPIO_FUNC_UART);  // RX 
+
+    config_gpios();
+    multicore_launch_core1(core1_main);
+
+    //Interrupt setup for IR 
+    gpio_set_irq_enabled_with_callback(IR0, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true, &unified_gpio_callback);
+    gpio_set_irq_enabled(IR1, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);  // Shares callback
+    //Interrupt setup for Encoders
+    // gpio_set_irq_enabled(ENC1_A, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);  // Shares callback
+    // gpio_set_irq_enabled(ENC2_A, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);  // Shares callback
+    gpio_set_irq_enabled_with_callback(ENC1_A, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true, &unified_gpio_callback);
+    gpio_set_irq_enabled(ENC2_A, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);  // Shares same callback
+
+   
+    gpio_init(SW1); gpio_set_dir(SW1, GPIO_IN); gpio_pull_up(SW1);
+    gpio_init(SW2); gpio_set_dir(SW2, GPIO_IN); gpio_pull_up(SW2);
+
+    gpio_set_irq_enabled_with_callback(SW1, GPIO_IRQ_EDGE_FALL, true, &unified_gpio_callback);
+    gpio_set_irq_enabled(SW2, GPIO_IRQ_EDGE_FALL, true);  // shares same callback
+
+    on_uart_rx("#45-1-10*");
+    on_uart_rx("#65-4-15*");
+    on_uart_rx("#50-1-20*");
+    on_uart_rx("submit");
+    printf("dummy data send");
+
+    irEventQueue = xQueueCreate(10, sizeof(uint32_t));
+    // Send out a string, with CR/LF conversions
+    printf(" Hello, UART!\n");
+    tm1637_display_number(&display1, 123);
+    tm1637_display_number(&display2, 321); // 1 decimal place
+    strip_init();
+    strip_set_led_color(5, 200, 222, 11);
+    
+//    xTaskCreate(ledTask, "LED", configMINIMAL_STACK_SIZE, NULL, tskIDLE_PRIORITY, NULL);
+    xTaskCreate(StripTask, "STRIP", configMINIMAL_STACK_SIZE, NULL, tskIDLE_PRIORITY, NULL);
+    xTaskCreate(EncoderPrintTask, "ENCPrint", 1024, NULL, 1, &encoderPrintTaskHandle);
+
+    //xTaskCreate(EncoderPrintTask, "ENCPrint", 1024, NULL, 1, NULL);
+    xTaskCreate(ServoTask1, "SERVO", configMINIMAL_STACK_SIZE, NULL, tskIDLE_PRIORITY, NULL);
+    xTaskCreate(ServoTask2, "SERVO", configMINIMAL_STACK_SIZE, NULL, tskIDLE_PRIORITY, NULL);
+    xTaskCreate(FinalVolumeTask, "PrintVolume", 1024, NULL, 1, NULL);
+    xTaskCreate(UARTTask, "UART Task", 512, NULL, 1, NULL);
+    xTaskCreate(ModeLEDTask, "ModeLED", 512, NULL, 1, NULL);
+
+      // Create queues
+    irEventQueue = xQueueCreate(10, sizeof(uint32_t));
+
+    // Create RTOS tasks
+    //xTaskCreate(IRMonitorTask, "IRTask", 1024, NULL, 2, NULL);
+    vTaskStartScheduler(); 
+    panic_unsupported();
+    
+}
+
+
+void encoder_gpio_callback(uint gpio, uint32_t events) {
+    // Add tiny delay for debouncing
+    busy_wait_us(1);  // ADD THIS LINE
+    // Encoder 1
+    if (gpio == ENC1_A) {
+        bool A = gpio_get(ENC1_A);
+        bool B = gpio_get(ENC1_B);
+        
+        // Improved logic
+        if (events & GPIO_IRQ_EDGE_RISE) {
+            // A went high
+            time_set += B ? -30 : 30;
+        } else {
+            // A went low  
+            time_set += B ? 30 : -30;
+        }
+        if (time_set < 0) time_set = 0;
+        if (time_set > 570) time_set = 570;
+    }
+    // Encoder 2
+    if (gpio == ENC2_A) {
+        bool A = gpio_get(ENC2_A);
+        bool B = gpio_get(ENC2_B);
+        
+        // Improved logic
+        if (events & GPIO_IRQ_EDGE_RISE) {
+            // A went high
+            limit_set += B ? -1 : 1;
+        } else {
+            // A went low
+            limit_set += B ? 1 : -1;
+        }
+        if (limit_set < 0) limit_set = 0;
+        if (limit_set > 4) limit_set = 4;
+    }
+
+}
+
+void unified_gpio_callback(uint gpio, uint32_t events) {
+    // Dispatch to IR handler
+    if (gpio == IR0 || gpio == IR1) {
+        gpio_callback(gpio, events);
+    }
+    // Dispatch to encoder handler
+    else if (gpio == ENC1_A || gpio == ENC2_A) {
+        encoder_gpio_callback(gpio, events);
+    }
+    else if (gpio == SW1 || gpio == SW2) {
+        button_gpio_callback(gpio, events);
+    }
+}
+
